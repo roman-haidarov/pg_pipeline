@@ -19,8 +19,8 @@ RSpec.describe PgPipeline::PreparedStatement do
     expect(statement.param_types).to eq([23])
     expect(statement.typed?).to be(false)
 
-    expect(PgPipeline::ClientOps).to receive(:query_prepared)
-      .with(client, statement, [7])
+    expect(client).to receive(:query_prepared)
+      .with(statement, [7])
       .and_return(:result)
 
     expect(statement.query([7])).to eq(:result)

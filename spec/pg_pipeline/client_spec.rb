@@ -2,8 +2,8 @@
 
 require "spec_helper"
 
-RSpec.describe PgPipeline::ClientOps do
-  describe ".submit_with_failover" do
+RSpec.describe PgPipeline::Client do
+  describe "#submit" do
     def client_double(pipeline_size:)
       pool = instance_double(PgPipeline::Pool, pipeline_size: pipeline_size)
       client = PgPipeline::Client.allocate
@@ -19,7 +19,7 @@ RSpec.describe PgPipeline::ClientOps do
         allow(pool).to receive(:pipeline_driver).and_return(driver)
         allow(driver).to receive(:submit) { |request| request }
 
-        request = described_class.submit_with_failover(client) { PgPipeline::Request.new(sql: "SELECT 1") }
+        request = client.__send__(:submit) { PgPipeline::Request.new(sql: "SELECT 1") }
         expect(request).to be_a(PgPipeline::Request)
         expect(driver).to have_received(:submit).once
       end.wait
@@ -42,7 +42,7 @@ RSpec.describe PgPipeline::ClientOps do
         end
         allow(live).to receive(:submit) { |request| request.queued!; request }
 
-        request = described_class.submit_with_failover(client) { PgPipeline::Request.new(sql: "SELECT 1") }
+        request = client.__send__(:submit) { PgPipeline::Request.new(sql: "SELECT 1") }
         expect(request.state).to eq(:queued)
         expect(calls).to eq(2)
       end.wait
@@ -66,7 +66,7 @@ RSpec.describe PgPipeline::ClientOps do
         end
         allow(live).to receive(:submit) { |request| request.queued!; request }
 
-        request = described_class.submit_with_failover(client) { PgPipeline::Request.new(sql: "SELECT 1") }
+        request = client.__send__(:submit) { PgPipeline::Request.new(sql: "SELECT 1") }
         expect(request.state).to eq(:queued)
         expect(calls).to eq(2)
       end.wait
@@ -81,7 +81,7 @@ RSpec.describe PgPipeline::ClientOps do
           .and_raise(PgPipeline::NotDispatchedError, "no live pipeline connections")
 
         expect {
-          described_class.submit_with_failover(client) { PgPipeline::Request.new(sql: "SELECT 1") }
+          client.__send__(:submit) { PgPipeline::Request.new(sql: "SELECT 1") }
         }.to raise_error(PgPipeline::NotDispatchedError)
 
         expect(driver).to have_received(:submit).twice
@@ -113,7 +113,7 @@ RSpec.describe PgPipeline::ClientOps do
           .with(client, "by_id", sql, [23], typed: false)
           .and_return(statement)
 
-        expect(described_class.prepare(client, "by_id", sql, [23])).to equal(statement)
+        expect(client.prepare("by_id", sql, [23])).to equal(statement)
       end
     end
 
@@ -128,7 +128,7 @@ RSpec.describe PgPipeline::ClientOps do
           .with(client, "by_id", sql, nil, typed: true)
           .and_return(statement)
 
-        expect(described_class.prepare(client, "by_id", sql, nil, typed: true)).to equal(statement)
+        expect(client.prepare("by_id", sql, nil, typed: true)).to equal(statement)
       end
     end
 
@@ -157,7 +157,7 @@ RSpec.describe PgPipeline::ClientOps do
         end
         expect(PgPipeline::SessionGuard).not_to receive(:assert_multiplexable_normalized!)
 
-        expect(described_class.query_prepared(client, statement, [7])).to equal(result)
+        expect(client.__send__(:query_prepared, statement, [7])).to equal(result)
       end
     end
   end
@@ -177,9 +177,9 @@ RSpec.describe PgPipeline::ClientOps do
       allow(pool).to receive(:graceful_close).and_raise(RuntimeError, "driver close failed")
       client = lifecycle_client(pool)
 
-      expect { described_class.close(client) }
+      expect { client.close }
         .to raise_error(RuntimeError, "driver close failed")
-      expect(described_class.started?(client)).to be(false)
+      expect(client.instance_variable_get(:@started)).to be(false)
     end
 
     it "keeps the client started when close is rejected before shutdown begins" do
@@ -188,9 +188,9 @@ RSpec.describe PgPipeline::ClientOps do
         .and_raise(PgPipeline::Error, "cannot close from inside a pinned block")
       client = lifecycle_client(pool)
 
-      expect { described_class.close(client) }
+      expect { client.close }
         .to raise_error(PgPipeline::Error, /cannot close/)
-      expect(described_class.started?(client)).to be(true)
+      expect(client.instance_variable_get(:@started)).to be(true)
     end
   end
 

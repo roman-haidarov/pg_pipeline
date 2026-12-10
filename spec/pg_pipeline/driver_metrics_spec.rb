@@ -43,7 +43,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@conn, connection)
       driver.instance_variable_set(:@inflight, [req])
 
-      PgPipeline::DriverOps.drain_results(driver)
+      driver.__send__(:drain_results)
 
       expect(req.settled?).to be(true)
       expect(driver.results_read).to eq(3)
@@ -66,7 +66,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@conn, connection)
       driver.instance_variable_set(:@inflight, [req])
 
-      expect { PgPipeline::DriverOps.drain_results(driver) }
+      expect { driver.__send__(:drain_results) }
         .to raise_error(PgPipeline::ProtocolError)
       expect(driver.results_read).to eq(2)
     end.wait

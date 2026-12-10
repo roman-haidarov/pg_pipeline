@@ -12,124 +12,131 @@ module PgPipeline
   class Client
     attr_reader :guard
 
-    def initialize(connection_args = nil, guard: :default, **pool_opts)
-      @owner_thread = nil
-      @scheduler = nil
-
-      @guard = SessionGuard.normalize_mode!(guard)
-      @pool = Pool.new(connection_args, **pool_opts)
-      @started = false
-    end
-
-    def self.open(connection_args = nil, **opts, &block)
-      ClientOps.open(connection_args, opts, &block)
-    end
-
-    def start = ClientOps.start(self)
-    def query(sql, params = RequestOps::EMPTY_PARAMS) = ClientOps.query(self, sql, params)
-
-    def prepare(name, sql, param_types = nil, typed: false)
-      ClientOps.prepare(self, name, sql, param_types, typed: typed)
-    end
-
-    def stats = ClientOps.stats(self)
-
-    def session(&block)
-      ClientOps.session(self, &block)
-    end
-
-    def transaction(&block)
-      ClientOps.transaction(self, &block)
-    end
-
-    def close = ClientOps.close(self)
-    def abort! = ClientOps.abort!(self)
-
-    private
-
-    attr_accessor :owner_thread, :scheduler, :started
-    attr_reader :pool
-  end
-
-  module ClientOps
-    module_function
-
-    def open(connection_args, opts)
-      client = Client.new(connection_args, **opts).start
+    def self.open(connection_args = nil, **opts)
+      client = new(connection_args, **opts).start
       yield client
     ensure
       client&.close
     end
 
-    def start(client)
-      raise Error, 'client already started' if started?(client)
+    def initialize(connection_args = nil, guard: :default, **pool_opts)
+      @guard = SessionGuard.normalize_mode!(guard)
+      @pool = Pool.new(connection_args, **pool_opts)
+      @owner_thread = nil
+      @scheduler = nil
+      @started = false
+    end
+
+    def start
+      raise Error, 'client already started' if @started
 
       scheduler = Fiber.scheduler
       raise Error, 'client start requires an active Fiber scheduler' unless scheduler
 
-      pool(client).start
-      client.__send__(:owner_thread=, Thread.current)
-      client.__send__(:scheduler=, scheduler)
-      client.__send__(:started=, true)
-      client
+      pool.start
+      @owner_thread = Thread.current
+      @scheduler = scheduler
+      @started = true
+      self
     end
 
-    def query(client, sql, params)
-      ensure_started!(client)
+    def query(sql, params = RequestOps::EMPTY_PARAMS)
+      assert_usable!
       sql = RequestOps.snapshot_sql(sql)
-      SessionGuard.assert_multiplexable_normalized!(sql, mode: client.guard)
+      SessionGuard.assert_multiplexable_normalized!(sql, mode: guard)
 
-      wait_for_request do
-        submit_with_failover(client) { Request.build(sql, params) }
-      end
+      await { Request.build(sql, params) }
     end
 
-    def prepare(client, name, sql, param_types, typed: false)
-      ensure_started!(client)
+    def prepare(name, sql, param_types = nil, typed: false)
+      assert_usable!
       sql = RequestOps.snapshot_sql(sql)
-      SessionGuard.assert_multiplexable_normalized!(sql, mode: client.guard)
-      pool(client).__send__(:prepare_statement, client, name, sql, param_types, typed: typed)
+      SessionGuard.assert_multiplexable_normalized!(sql, mode: guard)
+      pool.prepare_statement(self, name, sql, param_types, typed: typed)
     end
 
-    def query_prepared(client, statement, params)
-      ensure_started!(client)
+    def session
+      assert_usable!
 
-      wait_for_request do
-        submit_with_failover(client) do
-          request = Request.prepared_query(statement, params: params)
-          pool(client).bind_type_map(request, statement) if statement.typed?
-          request
+      pool.with_pinned do |conn|
+        session = Session.new(conn)
+        begin
+          yield session
+        ensure
+          session.__send__(:close!)
         end
       end
     end
 
-    def wait_for_request
-      request = yield
+    def transaction(&block)
+      assert_usable!
+
+      pool.with_pinned do |conn|
+        tx = Transaction.new(conn)
+        begin
+          tx.run(&block)
+        ensure
+          tx.__send__(:close!)
+        end
+      end
+    end
+
+    def stats
+      assert_usable!
+      pool.stats
+    end
+
+    def close = shutdown(:graceful_close)
+    def abort! = shutdown(:abort!)
+
+    private
+
+    attr_reader :pool
+
+    def query_prepared(statement, params)
+      assert_usable!
+
+      await do
+        request = Request.prepared_query(statement, params: params)
+        pool.bind_type_map(request, statement) if statement.typed?
+        request
+      end
+    end
+
+    def await(&build)
+      request = submit(&build)
       request.wait
     ensure
       request.cancel! if request && !request.settled?
     end
 
-    def submit_with_failover(client)
-      attempts = 0
-      client_pool = pool(client)
-      limit = [client_pool.pipeline_size, 1].max
-      last_error = nil
+    def submit(&build)
+      request = yield
+      error = submit_attempt(request)
+      return request unless error
 
-      while attempts < limit
-        request = yield
-        last_error = submit_attempt(client_pool, request)
-        return request unless last_error
-
-        attempts += 1
-        break if stop_retrying?(request, last_error)
-      end
-
-      raise_submission_error(last_error)
+      resubmit(request, error, &build)
     end
 
-    def submit_attempt(client_pool, request)
-      client_pool.__send__(:pipeline_driver).submit(request)
+    def resubmit(request, error)
+      attempts = 1
+      limit = [pool.pipeline_size, 1].max
+
+      until attempts >= limit || stop_retrying?(request, error)
+        request = yield
+        error = submit_attempt(request)
+        return request unless error
+
+        attempts += 1
+      end
+
+      raise error if error.is_a?(NotDispatchedError)
+
+      raise NotDispatchedError, error.message
+    end
+
+    def submit_attempt(request)
+      pool.pipeline_driver.submit(request)
       nil
     rescue NotDispatchedError, ShutdownError => e
       e
@@ -139,87 +146,27 @@ module PgPipeline
       error.is_a?(ShutdownError) && (request.state != :new || request.settled?)
     end
 
-    def raise_submission_error(error)
-      error ||= NotDispatchedError.new('no live pipeline connections; request was not dispatched')
-      raise error if error.is_a?(NotDispatchedError)
+    def shutdown(method_name)
+      return unless @started
 
-      raise NotDispatchedError, error.message
-    end
-
-    def session(client)
-      ensure_started!(client)
-
-      pool(client).__send__(:with_pinned) do |conn|
-        session = Session.new(conn)
-        begin
-          yield session
-        ensure
-          SessionOps.close!(session)
-        end
-      end
-    end
-
-    def transaction(client, &block)
-      ensure_started!(client)
-
-      pool(client).__send__(:with_pinned) do |conn|
-        tx = Transaction.new(conn)
-        begin
-          TransactionOps.run(tx, &block)
-        ensure
-          SessionOps.close!(tx)
-        end
-      end
-    end
-
-    def stats(client)
-      ensure_started!(client)
-      pool(client).stats
-    end
-
-    def close(client)
-      return unless started?(client)
-
-      ensure_context!(client)
-      client_pool = pool(client)
+      assert_context!
       begin
-        client_pool.graceful_close
+        pool.public_send(method_name)
       ensure
-        client.__send__(:started=, false) if client_pool.closing?
+        @started = false if pool.closing?
       end
     end
 
-    def abort!(client)
-      return unless started?(client)
+    def assert_usable!
+      raise Error, 'client not started; call #start or use Client.open' unless @started
 
-      ensure_context!(client)
-      client_pool = pool(client)
-      begin
-        client_pool.abort!
-      ensure
-        client.__send__(:started=, false) if client_pool.closing?
-      end
+      assert_context!
     end
 
-    def pool(client)
-      client.__send__(:pool)
-    end
-
-    def ensure_started!(client)
-      raise Error, 'client not started; call #start or use Client.open' unless started?(client)
-
-      ensure_context!(client)
-    end
-
-    def ensure_context!(client)
-      return if Thread.current.equal?(client.__send__(:owner_thread)) &&
-                Fiber.scheduler.equal?(client.__send__(:scheduler))
+    def assert_context!
+      return if Thread.current.equal?(@owner_thread) && Fiber.scheduler.equal?(@scheduler)
 
       raise Error, 'client is reactor-local and cannot be used from another thread/scheduler'
-    end
-
-    def started?(client)
-      client.__send__(:started)
     end
   end
 end

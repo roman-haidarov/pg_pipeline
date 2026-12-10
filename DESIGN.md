@@ -12,21 +12,45 @@ Pipeline mode does not parallelize execution inside one PostgreSQL backend.
 ## 2. Non-negotiable ownership invariant
 
 ```text
-one ConnectionDriver == one PG::Connection == one task that calls it
+one ConnectionDriver == one PG::Connection == one critical section that calls it
 ```
 
-The owner task is the only code allowed to call `PG::Connection` methods.
-Reader/writer watcher tasks only wait on the memoized socket IO and enqueue
-readiness events.
+Only code running inside the driver's critical section (`driver.processing`)
+may call `PG::Connection` methods. Two fibers can enter it, never at the same
+time:
 
-This avoids concurrent mutation of libpq protocol state while still giving the
-owner three wakeup sources:
+- the **owner** task, for every queued event (submitted requests, socket
+  writable, close, abort, fault);
+- the **reader** watcher, for socket-readable wakeups, but only when the owner
+  is parked outside the section.
+
+The critical section never yields to the scheduler on its non-failure paths
+(`send_*`, `sync_flush`, `consume_input`, `is_busy`, `sync_get_result`,
+`Scheduler#unblock` and queue pushes are all non-yielding), so cooperative
+scheduling alone guarantees exclusion. Shutdown paths that do yield (fatal
+close, graceful-close teardown) clear `driver.running` first, which stops the
+reader before it can re-enter. The flag makes it explicit: a reader that
+wakes while the owner holds the section falls back to the event handoff
+(`:readable` + `reader_rearm`) instead of touching the connection.
 
 ```text
 submitted request ----\
-socket readable -------+--> event queue --> OWNER --> PG::Connection
-socket writable -------/
+socket writable -------+--> event queue --> OWNER ---\
+close / abort / fault -/                              +--> PG::Connection
+socket readable --> READER (owner parked) -----------/
+                    \-> handoff to OWNER (owner busy)
 ```
+
+Reading inline saves the readable-event round trip (reader -> queue -> owner ->
+rearm -> reader: four fiber switches and an extra reactor turn) on every
+response, which dominates latency at low concurrency.
+
+The reader never tears the driver down itself, because teardown yields and
+joins the watchers. On failure it records `driver.fault`, stops accepting work
+and enqueues `:fault`; the owner checks the fault slot before acting on any
+queued event, so stale request events cannot dispatch onto a broken
+connection. When a graceful close is draining and the reader settles the last
+in-flight unit, it enqueues `:drained` so the owner can finish the close.
 
 ## 3. Raw nonblocking mode
 
@@ -51,8 +75,12 @@ sync_get_result
 `is_busy` is only a readiness predicate: false means the next
 `sync_get_result` will not block. It is not a request boundary.
 
-The owner calls `consume_input` on a socket-readable event and then drains until
-`is_busy` becomes true or the in-flight FIFO is empty. A drain pass exhausts all
+On a socket-readable wakeup the critical section calls `consume_input` and then
+drains until `is_busy` becomes true or the in-flight FIFO is empty. `is_busy` is
+probed only where libpq may need more input: before a unit's first result and
+before each `PGRES_PIPELINE_SYNC`. In pipeline mode the `nil` that follows a
+query result is produced locally by libpq without reading the socket, so it is
+fetched without the probe (one GVL-releasing call saved per unit). A drain pass exhausts all
 currently buffered results, including locally represented pipeline-aborted and
 pipeline-sync statuses. Request, writable and bookkeeping events therefore do
 not poll `is_busy` again: without a new `consume_input` they cannot reveal new

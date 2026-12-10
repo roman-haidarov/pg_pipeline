@@ -12,46 +12,48 @@ module PgPipeline
       @savepoint_seq = 0
     end
 
-    def run(&block)
-      TransactionOps.run(self, &block)
-    end
-
-    def savepoint(name = nil, &block)
-      TransactionOps.savepoint(self, name, &block)
-    end
-
     def open? = @open
 
-    private
+    def run
+      conn = connection!
+      raise Error, 'transaction is already open' if @open
 
-    attr_accessor :open, :savepoint_seq
-  end
-
-  module TransactionOps
-    module_function
-
-    def run(transaction)
-      SessionOps.ensure_active!(transaction)
-      raise Error, 'transaction is already open' if transaction.open?
-
-      conn = SessionOps.connection(transaction)
       conn.exec('BEGIN')
-      transaction.__send__(:open=, true)
+      @open = true
       begin
-        result = yield transaction
+        result = yield self
         commit(conn)
-        transaction.__send__(:open=, false)
+        @open = false
         result
       rescue Exception
-        rollback_quietly(transaction)
+        rollback_quietly
         raise
       end
     end
 
+    def savepoint(name = nil)
+      conn = connection!
+      raise Error, 'savepoint requires an open transaction' unless @open
+
+      @savepoint_seq += 1
+      ident = conn.quote_ident(name || "pgp_sp_#{@savepoint_seq}")
+      conn.exec("SAVEPOINT #{ident}")
+      begin
+        result = yield self
+        conn.exec("RELEASE SAVEPOINT #{ident}")
+        result
+      rescue Exception
+        rollback_to_savepoint(ident)
+        raise
+      end
+    end
+
+    private
+
     def commit(conn)
       conn.exec('COMMIT')
     rescue PG::Error => e
-      raise unless indeterminate_commit_failure?(conn, e)
+      raise unless TransactionOps.indeterminate_commit_failure?(conn, e)
 
       raise IndeterminateCommitError.new(
         'COMMIT acknowledgement was not received; the transaction may have committed ' \
@@ -59,38 +61,8 @@ module PgPipeline
       ), cause: e
     end
 
-    def indeterminate_commit_failure?(conn, error)
-      return true if defined?(PG::ConnectionBad) && error.is_a?(PG::ConnectionBad)
-      return false unless conn.respond_to?(:finished?) && conn.respond_to?(:status)
-      return true if conn.finished?
-
-      conn.status != PG::CONNECTION_OK
-    rescue PG::Error
-      true
-    end
-
-    def savepoint(transaction, name)
-      SessionOps.ensure_active!(transaction)
-      raise Error, 'savepoint requires an open transaction' unless transaction.open?
-
-      conn = SessionOps.connection(transaction)
-      seq = transaction.__send__(:savepoint_seq) + 1
-      transaction.__send__(:savepoint_seq=, seq)
-      point = name || "pgp_sp_#{seq}"
-      ident = conn.quote_ident(point)
-      conn.exec("SAVEPOINT #{ident}")
-      begin
-        result = yield transaction
-        conn.exec("RELEASE SAVEPOINT #{ident}")
-        result
-      rescue Exception
-        rollback_to_savepoint(transaction, ident)
-        raise
-      end
-    end
-
-    def rollback_to_savepoint(transaction, ident)
-      conn = SessionOps.connection(transaction)
+    def rollback_to_savepoint(ident)
+      conn = @conn
       return unless conn
 
       conn.exec("ROLLBACK TO SAVEPOINT #{ident}")
@@ -99,15 +71,28 @@ module PgPipeline
       nil
     end
 
-    def rollback_quietly(transaction)
-      return unless transaction.open?
+    def rollback_quietly
+      return unless @open
 
-      conn = SessionOps.connection(transaction)
-      conn&.exec('ROLLBACK')
+      @conn&.exec('ROLLBACK')
     rescue PG::Error
       nil
     ensure
-      transaction.__send__(:open=, false)
+      @open = false
+    end
+  end
+
+  module TransactionOps
+    module_function
+
+    def indeterminate_commit_failure?(conn, error)
+      return true if error.is_a?(PG::ConnectionBad)
+      return false unless conn.respond_to?(:finished?) && conn.respond_to?(:status)
+      return true if conn.finished?
+
+      conn.status != PG::CONNECTION_OK
+    rescue PG::Error
+      true
     end
   end
 end

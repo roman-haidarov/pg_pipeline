@@ -10,7 +10,7 @@ RSpec.describe PgPipeline::TypeMaps do
   def request(name: "pgp_1", type_map: nil)
     req = PgPipeline::PreparedQueryRequest.allocate
     req.instance_variable_set(:@statement_name, name)
-    req.type_map = type_map
+    req.bind_type_map(type_map)
     req
   end
 

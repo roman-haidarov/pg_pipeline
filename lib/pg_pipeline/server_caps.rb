@@ -20,12 +20,13 @@ module PgPipeline
       @pipeline_api = pipeline_api
       @fast_sync_api = fast_sync_api
       @raw_pipeline_sync_api = raw_pipeline_sync_api
+      @fast_sync = Caps.fast_sync?(self)
     end
 
     def self.from_connection(conn) = Caps.from_connection(conn)
     def supported? = Caps.supported?(self)
     def assert_supported! = Caps.assert_supported!(self)
-    def fast_sync? = Caps.fast_sync?(self)
+    def fast_sync? = @fast_sync
     def place_sync(conn) = Caps.place_sync(self, conn)
   end
 
@@ -69,7 +70,7 @@ module PgPipeline
     end
 
     def place_sync(caps, conn)
-      if fast_sync?(caps)
+      if caps.fast_sync?
         conn.send_pipeline_sync
       elsif caps.raw_pipeline_sync_api
         conn.sync_pipeline_sync

@@ -26,7 +26,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
   end
 
   def drain(driver)
-    PgPipeline::DriverOps.drain_results(driver)
+    driver.__send__(:drain_results)
   end
 
   it "does not pop the FIFO on PGRES_FATAL_ERROR before query nil + Sync" do
@@ -83,7 +83,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       sync_result = driver_result.new(PG::PGRES_PIPELINE_SYNC, nil, false)
       connection = instance_double("PG::Connection")
 
-      allow(connection).to receive(:is_busy).and_return(false, false, true, false)
+      allow(connection).to receive(:is_busy).and_return(false, true, false)
       allow(connection).to receive(:sync_get_result).and_return(query_result, nil, sync_result)
 
       driver = driver_for(connection, [req])
@@ -111,7 +111,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@inflight, [inflight])
       driver.instance_variable_set(:@requests, queue)
 
-      PgPipeline::DriverOps.fail_all(driver, PgPipeline::ConnectionLostError.new("lost"))
+      driver.__send__(:fail_all, PgPipeline::ConnectionLostError.new("lost"))
 
       expect { inflight.wait }.to raise_error(PgPipeline::IndeterminateResultError, /outcome is indeterminate/)
       expect { queued.wait }.to raise_error(PgPipeline::NotDispatchedError, /was not dispatched/)
@@ -144,7 +144,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@caps, caps)
       driver.instance_variable_set(:@dispatching, req)
 
-      expect(PgPipeline::DriverOps.send_unit(driver, req)).to be(false)
+      expect(driver.__send__(:send_unit, req)).to be(false)
       expect(req.settled?).to be(true)
       expect { req.wait }.to raise_error(TypeError, "bad bind")
     end.wait
@@ -164,7 +164,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@caps, caps)
       driver.instance_variable_set(:@dispatching, req)
 
-      expect(PgPipeline::DriverOps.send_unit(driver, req)).to be(false)
+      expect(driver.__send__(:send_unit, req)).to be(false)
       expect(req.settled?).to be(true)
       expect { req.wait }.to raise_error(RuntimeError, "custom encoder exploded")
     end.wait
@@ -189,7 +189,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@caps, caps)
       driver.instance_variable_set(:@dispatching, req)
 
-      expect(PgPipeline::DriverOps.send_unit(driver, req)).to be(false)
+      expect(driver.__send__(:send_unit, req)).to be(false)
 
       expect(driver.instance_variable_get(:@dispatching)).to be_nil
       expect { req.wait }.to raise_error(PgPipeline::NotDispatchedError, /before libpq accepted/)
@@ -216,7 +216,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@dispatching, req)
 
       expect {
-        PgPipeline::DriverOps.send_unit(driver, req)
+        driver.__send__(:send_unit, req)
       }.to raise_error(PgPipeline::ConnectionLostError, /dispatch failed/)
 
       expect { req.wait }.to raise_error(PgPipeline::NotDispatchedError, /before libpq accepted/)
@@ -238,7 +238,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@dispatching, req)
 
       expect {
-        PgPipeline::DriverOps.send_unit(driver, req)
+        driver.__send__(:send_unit, req)
       }.to raise_error(PgPipeline::ConnectionLostError, /dispatch failed/)
 
       expect { req.wait }.to raise_error(PgPipeline::NotDispatchedError, /before libpq accepted/)
@@ -257,10 +257,10 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@requests, queue)
       driver.instance_variable_set(:@inflight, [probe])
 
-      expect(PgPipeline::DriverOps).to receive(:abort!)
-        .with(driver, an_instance_of(PgPipeline::ConnectionLostError))
+      expect(driver).to receive(:abort!)
+        .with(an_instance_of(PgPipeline::ConnectionLostError))
 
-      expect(PgPipeline::DriverOps.abort_timed_out_health_probe(driver, probe)).to be(false)
+      expect(driver.__send__(:abort_timed_out_health_probe, probe)).to be(false)
     end.wait
   end
 
@@ -277,8 +277,8 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@requests, queue)
       driver.instance_variable_set(:@inflight, [probe, user])
 
-      expect(PgPipeline::DriverOps).not_to receive(:abort!)
-      expect(PgPipeline::DriverOps.abort_timed_out_health_probe(driver, probe)).to be(true)
+      expect(driver).not_to receive(:abort!)
+      expect(driver.__send__(:abort_timed_out_health_probe, probe)).to be(true)
     end.wait
   end
 
@@ -297,7 +297,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       driver.instance_variable_set(:@running, true)
 
       expect {
-        PgPipeline::DriverOps.submit(driver, req)
+        driver.submit(req)
       }.to raise_error(PgPipeline::NotDispatchedError)
 
       expect(req.state).to eq(:new)
@@ -343,7 +343,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
     expect(writer).to receive(:stop).ordered
     expect(conn).not_to receive(:close) # finished? true → safe_close_conn no-ops
 
-    PgPipeline::DriverOps.teardown_watchers(driver)
+    driver.__send__(:teardown_watchers)
     expect(driver.socket).to be_nil
   end
 
@@ -366,7 +366,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
     allow(reader).to receive(:wait).and_raise(RuntimeError, "reader failed")
     expect(writer).to receive(:wait).with(PgPipeline::DriverOps::WATCHER_JOIN_TIMEOUT)
 
-    expect { PgPipeline::DriverOps.teardown_watchers(driver) }.not_to raise_error
+    expect { driver.__send__(:teardown_watchers) }.not_to raise_error
     expect(driver.reader_task).to be_nil
     expect(driver.writer_task).to be_nil
   end
@@ -390,7 +390,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
     allow(reader).to receive(:wait).and_raise(PgPipeline::Runtime::Cancel.new("cancelled"))
     expect(writer).to receive(:wait).with(PgPipeline::DriverOps::WATCHER_JOIN_TIMEOUT)
 
-    expect { PgPipeline::DriverOps.teardown_watchers(driver) }.not_to raise_error
+    expect { driver.__send__(:teardown_watchers) }.not_to raise_error
   end
 
   it "joins the owner after a failed start tears down watchers" do
@@ -409,9 +409,8 @@ RSpec.describe PgPipeline::ConnectionDriver do
 
     expect(owner).to receive(:wait).with(PgPipeline::DriverOps::OWNER_JOIN_TIMEOUT)
 
-    # Simulate the start rescue path: watchers already torn down, owner still set.
-    PgPipeline::DriverOps.teardown_watchers(driver)
-    PgPipeline::DriverOps.join_owner(driver)
+    driver.__send__(:teardown_watchers)
+    driver.__send__(:join_owner)
   end
 
   it "reports the owner join timeout in leak warnings" do
@@ -420,7 +419,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
     task = instance_double(PgPipeline::Runtime::Task, name: :owner)
 
     expect {
-      PgPipeline::DriverOps.warn_leaked_task(driver, task, PgPipeline::DriverOps::OWNER_JOIN_TIMEOUT)
+      driver.__send__(:warn_leaked_task, task, PgPipeline::DriverOps::OWNER_JOIN_TIMEOUT)
     }.to output(/task :owner.*#{PgPipeline::DriverOps::OWNER_JOIN_TIMEOUT}s/).to_stderr
   end
 
@@ -438,7 +437,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       instance_double(PgPipeline::Runtime::Queue, enqueue: nil)
     )
 
-    expect { PgPipeline::DriverOps.abort!(driver, PgPipeline::ConnectionLostError.new("gone")) }
+    expect { driver.__send__(:abort!, PgPipeline::ConnectionLostError.new("gone")) }
       .not_to raise_error
   end
 
@@ -467,7 +466,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       expect(connection).not_to receive(:is_busy)
       driver = event_driver(connection, inflight: [req])
 
-      PgPipeline::DriverOps.process_event(driver, :requests)
+      driver.__send__(:process_event, :requests)
 
       expect(driver.request_event_pending).to be(false)
     end
@@ -479,7 +478,7 @@ RSpec.describe PgPipeline::ConnectionDriver do
       expect(connection).to receive(:is_busy).once.and_return(true)
       driver = event_driver(connection, inflight: [req])
 
-      PgPipeline::DriverOps.process_event(driver, :readable)
+      driver.__send__(:process_event, :readable)
     end
 
     it "flushes a writable event without polling for results" do
@@ -488,9 +487,9 @@ RSpec.describe PgPipeline::ConnectionDriver do
       expect(connection).to receive(:sync_flush).once.and_return(true)
       expect(connection).not_to receive(:is_busy)
       driver = event_driver(connection, inflight: [req])
-      driver.writer_armed = true
+      driver.instance_variable_set(:@writer_armed, true)
 
-      PgPipeline::DriverOps.process_event(driver, :writable)
+      driver.__send__(:process_event, :writable)
 
       expect(driver.writer_armed).to be(false)
     end
@@ -500,10 +499,10 @@ RSpec.describe PgPipeline::ConnectionDriver do
       connection = instance_double("PG::Connection")
       expect(connection).not_to receive(:sync_flush)
       driver = event_driver(connection, inflight: [req])
-      driver.needs_flush = true
-      driver.writer_armed = true
+      driver.instance_variable_set(:@needs_flush, true)
+      driver.instance_variable_set(:@writer_armed, true)
 
-      PgPipeline::DriverOps.process_event(driver, :requests)
+      driver.__send__(:process_event, :requests)
 
       expect(driver.needs_flush).to be(true)
       expect(driver.writer_armed).to be(true)
@@ -526,7 +525,9 @@ RSpec.describe PgPipeline::ConnectionDriver do
       request = PgPipeline::Request.prepare(statement)
       expect(connection).to receive(:send_prepare).with("pgp_1", "SELECT $1::int", [23])
 
-      PgPipeline::DriverOps.send_command(connection, request)
+      driver = described_class.allocate
+      driver.instance_variable_set(:@conn, connection)
+      driver.__send__(:send_command, request)
     end
 
     it "uses send_query_prepared for prepared executions" do
@@ -534,7 +535,9 @@ RSpec.describe PgPipeline::ConnectionDriver do
       request = PgPipeline::Request.prepared_query(statement, params: [7])
       expect(connection).to receive(:send_query_prepared).with("pgp_1", [7])
 
-      PgPipeline::DriverOps.send_command(connection, request)
+      driver = described_class.allocate
+      driver.instance_variable_set(:@conn, connection)
+      driver.__send__(:send_command, request)
     end
   end
 end

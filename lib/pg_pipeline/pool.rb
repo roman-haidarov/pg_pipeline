@@ -15,46 +15,48 @@ module PgPipeline
     :reconnect_interval, :reconnect_backoff_max, :health_check, :health_interval,
     :health_timeout, :cancel_pinned_on_abort
   ) do
-    def self.build(options)
-      unknown = options.keys - members
-      raise ArgumentError, "unknown keyword: #{unknown.first}" unless unknown.empty?
+    class << self
+      def build(options)
+        unknown = options.keys - members
+        raise ArgumentError, "unknown keyword: #{unknown.first}" unless unknown.empty?
 
-      new(**normalize_settings(defaults.merge(options)))
+        new(**normalize_settings(defaults.merge(options)))
+      end
+
+      private
+
+      def defaults
+        {
+          pipeline_size: Pool::DEFAULT_PIPELINE_SIZE,
+          pinned_size: Pool::DEFAULT_PINNED_SIZE,
+          max_pending: ConnectionDriver::DEFAULT_MAX_PENDING,
+          max_in_flight: ConnectionDriver::DEFAULT_MAX_IN_FLIGHT,
+          reconnect: true,
+          reconnect_interval: Pool::DEFAULT_RECONNECT_INTERVAL,
+          reconnect_backoff_max: Pool::DEFAULT_RECONNECT_BACKOFF_MAX,
+          health_check: true,
+          health_interval: Pool::DEFAULT_HEALTH_INTERVAL,
+          health_timeout: Pool::DEFAULT_HEALTH_TIMEOUT,
+          cancel_pinned_on_abort: true
+        }
+      end
+
+      def normalize_settings(values)
+        {
+          pipeline_size: PoolOps.positive_integer!(values.fetch(:pipeline_size), :pipeline_size),
+          pinned_size: PoolOps.nonnegative_integer!(values.fetch(:pinned_size), :pinned_size),
+          max_pending: values.fetch(:max_pending),
+          max_in_flight: values.fetch(:max_in_flight),
+          reconnect: values.fetch(:reconnect),
+          reconnect_interval: PoolOps.finite_float!(values.fetch(:reconnect_interval), :reconnect_interval),
+          reconnect_backoff_max: PoolOps.finite_float!(values.fetch(:reconnect_backoff_max), :reconnect_backoff_max),
+          health_check: values.fetch(:health_check),
+          health_interval: PoolOps.finite_float!(values.fetch(:health_interval), :health_interval, allow_zero: true),
+          health_timeout: PoolOps.finite_float!(values.fetch(:health_timeout), :health_timeout),
+          cancel_pinned_on_abort: values.fetch(:cancel_pinned_on_abort)
+        }
+      end
     end
-
-    def self.defaults
-      {
-        pipeline_size: Pool::DEFAULT_PIPELINE_SIZE,
-        pinned_size: Pool::DEFAULT_PINNED_SIZE,
-        max_pending: ConnectionDriver::DEFAULT_MAX_PENDING,
-        max_in_flight: ConnectionDriver::DEFAULT_MAX_IN_FLIGHT,
-        reconnect: true,
-        reconnect_interval: Pool::DEFAULT_RECONNECT_INTERVAL,
-        reconnect_backoff_max: Pool::DEFAULT_RECONNECT_BACKOFF_MAX,
-        health_check: true,
-        health_interval: Pool::DEFAULT_HEALTH_INTERVAL,
-        health_timeout: Pool::DEFAULT_HEALTH_TIMEOUT,
-        cancel_pinned_on_abort: true
-      }
-    end
-
-    def self.normalize_settings(values)
-      {
-        pipeline_size: PoolOps.positive_integer!(values.fetch(:pipeline_size), :pipeline_size),
-        pinned_size: PoolOps.nonnegative_integer!(values.fetch(:pinned_size), :pinned_size),
-        max_pending: values.fetch(:max_pending),
-        max_in_flight: values.fetch(:max_in_flight),
-        reconnect: values.fetch(:reconnect),
-        reconnect_interval: PoolOps.finite_float!(values.fetch(:reconnect_interval), :reconnect_interval),
-        reconnect_backoff_max: PoolOps.finite_float!(values.fetch(:reconnect_backoff_max), :reconnect_backoff_max),
-        health_check: values.fetch(:health_check),
-        health_interval: PoolOps.finite_float!(values.fetch(:health_interval), :health_interval, allow_zero: true),
-        health_timeout: PoolOps.finite_float!(values.fetch(:health_timeout), :health_timeout),
-        cancel_pinned_on_abort: values.fetch(:cancel_pinned_on_abort)
-      }
-    end
-
-    private_class_method :defaults, :normalize_settings
   end
   private_constant :PoolSettings
 
@@ -92,7 +94,6 @@ module PgPipeline
       @driver_attempts = []
       @driver_last_health = []
       @rr = 0
-      @rr_slot = [0]
       @reconnects = 0
       @health_failures = 0
       @supervisor_error = nil
@@ -163,13 +164,15 @@ module PgPipeline
     def closing? = @closing
 
     def pipeline_driver
-      ensure_available!
+      ensure_available! unless @started && !@closing && !@closed
 
-      driver = PoolOps.select_driver_into(@drivers, @rr, @rr_slot)
-      @rr = @rr_slot[0]
-      raise NotDispatchedError, 'no live pipeline connections; request was not dispatched' unless driver
+      drivers = @drivers
+      index = PoolOps.select_driver_index(drivers, @rr)
+      raise NotDispatchedError, 'no live pipeline connections; request was not dispatched' unless index
 
-      driver
+      next_index = index + 1
+      @rr = next_index == drivers.length ? 0 : next_index
+      drivers[index]
     end
 
     def bind_type_map(request, statement)
@@ -711,36 +714,38 @@ module PgPipeline
       raise ArgumentError, "#{name} must be an integer >= 0"
     end
 
-    def select_driver_into(drivers, round_robin, slot)
+    def select_driver_index(drivers, round_robin)
       size = drivers.length
-      if size.zero?
-        slot[0] = round_robin
-        return nil
-      end
+      return nil if size.zero?
 
-      start = round_robin % size
-      best = nil
-      best_index = 0
+      index = round_robin % size
+      best_index = nil
       best_load = 0
-      offset = 0
+      remaining = size
 
-      while offset < size
-        index = start + offset
-        index -= size if index >= size
+      while remaining > 0
         driver = drivers[index]
-        offset += 1
-        next unless driver.available?
+        if driver.available?
+          load = driver.load
+          if best_index.nil? || load < best_load
+            return index if load.zero?
 
-        load = driver.load
-        next unless best.nil? || load < best_load
-
-        best = driver
-        best_index = index
-        best_load = load
+            best_index = index
+            best_load = load
+          end
+        end
+        index += 1
+        index = 0 if index == size
+        remaining -= 1
       end
 
-      slot[0] = best ? (best_index + 1) % size : round_robin
-      best
+      best_index
+    end
+
+    def select_driver_into(drivers, round_robin, slot)
+      index = select_driver_index(drivers, round_robin)
+      slot[0] = index ? (index + 1) % drivers.length : round_robin
+      index && drivers[index]
     end
 
     def select_driver(drivers, round_robin)
