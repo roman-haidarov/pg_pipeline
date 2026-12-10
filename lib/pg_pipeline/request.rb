@@ -4,9 +4,22 @@ require_relative 'errors'
 
 module PgPipeline
   class Request
-    attr_reader :sql, :params
-    attr_accessor :state, :cancelled, :settled, :result_seen, :query_boundary_seen,
-                  :result, :error, :waiter, :waiter_scheduler, :type_map
+    attr_reader :sql, :params, :state, :cancelled, :settled, :result_seen, :query_boundary_seen,
+                :result, :error, :waiter, :waiter_scheduler, :type_map
+
+    class << self
+      def build(sql, params)
+        request = allocate
+        request.__send__(:init_query, sql, params)
+        request
+      end
+
+      def prepare(statement) = PrepareRequest.new(statement)
+
+      def prepared_query(statement, params: nil)
+        PreparedQueryRequest.build(statement, params)
+      end
+    end
 
     def initialize(sql:, params: nil)
       @sql = RequestOps.snapshot_sql(sql)
@@ -23,35 +36,126 @@ module PgPipeline
       @type_map = nil
     end
 
-    def self.build(sql, params)
-      request = allocate
-      request.__send__(:init_query, sql, params)
-      request
-    end
-
-    def self.prepare(statement) = PrepareRequest.new(statement)
-
-    def self.prepared_query(statement, params: nil)
-      PreparedQueryRequest.build(statement, params)
-    end
-
     def operation = :query
 
-    def queued! = RequestOps.transition!(self, :new, :queued)
-    def dispatched! = RequestOps.transition!(self, :queued, :dispatched)
-    def accept_result(result) = RequestOps.accept_result(self, result)
-    def record_error!(error, result: nil) = RequestOps.record_error!(self, error, result)
-    def query_boundary! = RequestOps.query_boundary!(self)
-    def finish! = RequestOps.finish!(self)
-    def reject!(error) = RequestOps.reject!(self, error)
-    def cancel! = RequestOps.cancel!(self)
-    def wait = RequestOps.wait(self)
+    def queued!
+      state = @state
+      raise ProtocolError, "invalid request transition #{state.inspect} -> :queued" unless state == :new
+
+      @state = :queued
+    end
+
+    def dispatched!
+      state = @state
+      raise ProtocolError, "invalid request transition #{state.inspect} -> :dispatched" unless state == :queued
+
+      @state = :dispatched
+    end
+
+    def accept_result(result)
+      assert_result_slot!
+      @result_seen = true
+      if @cancelled
+        RequestOps.clear_result(result)
+      else
+        @result = result
+      end
+    end
+
+    def record_error!(error, result: nil)
+      assert_result_slot!
+      @result_seen = true
+      if @cancelled
+        RequestOps.clear_result(result)
+      else
+        @error ||= error
+      end
+    end
+
+    def query_boundary!
+      raise ProtocolError, 'query boundary before query result' unless @result_seen
+      raise ProtocolError, 'duplicate query boundary' if @query_boundary_seen
+
+      @query_boundary_seen = true
+    end
+
+    def finish!
+      raise ProtocolError, 'sync arrived before query boundary' unless @query_boundary_seen
+      return if @settled
+
+      settle!
+    end
+
+    def reject!(error)
+      return if @settled
+
+      RequestOps.clear_result(@result)
+      @result = nil
+      @error ||= error
+      settle!
+    end
+
+    def cancel!
+      return if @cancelled
+
+      @cancelled = true
+      RequestOps.clear_result(@result)
+      @result = nil
+      error = @error
+      error.clear_result! if error.respond_to?(:clear_result!)
+    end
+
+    def bind_type_map(map)
+      @type_map = map
+    end
+
+    def wait
+      park unless @settled
+      error = @error
+      raise error if error
+
+      @result
+    end
 
     def query_boundary_seen? = @query_boundary_seen
     def cancelled? = @cancelled
     def settled? = @settled
 
     private
+
+    def assert_result_slot!
+      raise ProtocolError, 'result arrived after query boundary' if @query_boundary_seen
+      raise ProtocolError, 'multiple results for one pipeline unit' if @result_seen
+    end
+
+    def settle!
+      @settled = true
+      @state = :done
+      waiter = @waiter
+      return unless waiter
+
+      scheduler = @waiter_scheduler
+      @waiter = nil
+      @waiter_scheduler = nil
+      scheduler.unblock(self, waiter) unless @cancelled
+    end
+
+    def park
+      raise ProtocolError, 'request already has a waiter' if @waiter
+
+      scheduler = Fiber.scheduler
+      raise Error, 'request wait requires an active Fiber scheduler' unless scheduler
+
+      waiter = Fiber.current
+      @waiter = waiter
+      @waiter_scheduler = scheduler
+      scheduler.block(self, nil) until @settled
+    ensure
+      if waiter && @waiter.equal?(waiter)
+        @waiter = nil
+        @waiter_scheduler = nil
+      end
+    end
 
     def init_query(sql, params)
       @sql = RequestOps.snapshot_sql(sql)
@@ -172,113 +276,6 @@ module PgPipeline
       param_types.map { |oid| oid.nil? ? nil : Integer(oid) }.freeze
     rescue ArgumentError, TypeError
       raise ArgumentError, 'param_types must contain only integer OIDs or nil'
-    end
-
-    def transition!(req, from, to)
-      state = req.state
-      raise ProtocolError, "invalid request transition #{state.inspect} -> #{to.inspect}" unless state == from
-
-      req.state = to
-    end
-
-    def accept_result(req, result)
-      assert_result_slot!(req)
-      req.result_seen = true
-
-      if req.cancelled
-        clear_result(result)
-      else
-        req.result = result
-      end
-    end
-
-    def record_error!(req, error, result)
-      assert_result_slot!(req)
-      req.result_seen = true
-
-      if req.cancelled
-        clear_result(result)
-      else
-        req.error ||= error
-      end
-    end
-
-    def query_boundary!(req)
-      raise ProtocolError, 'query boundary before query result' unless req.result_seen
-      raise ProtocolError, 'duplicate query boundary' if req.query_boundary_seen
-
-      req.query_boundary_seen = true
-    end
-
-    def finish!(req)
-      raise ProtocolError, 'sync arrived before query boundary' unless req.query_boundary_seen
-      return if req.settled
-
-      req.settled = true
-      req.state = :done
-      wake_waiter(req) unless req.cancelled
-    end
-
-    def reject!(req, error)
-      return if req.settled
-
-      clear_result(req.result)
-      req.result = nil
-      req.error ||= error
-      req.settled = true
-      req.state = :done
-      wake_waiter(req) unless req.cancelled
-    end
-
-    def cancel!(req)
-      return if req.cancelled
-
-      req.cancelled = true
-      clear_result(req.result)
-      req.result = nil
-      error = req.error
-      error.clear_result! if error.respond_to?(:clear_result!)
-    end
-
-    def wait(req)
-      park_waiter(req) unless req.settled
-      error = req.error
-      raise error if error
-
-      req.result
-    end
-
-    def park_waiter(req)
-      raise ProtocolError, 'request already has a waiter' if req.waiter
-
-      scheduler = Fiber.scheduler
-      raise Error, 'request wait requires an active Fiber scheduler' unless scheduler
-
-      waiter = Fiber.current
-      req.waiter = waiter
-      req.waiter_scheduler = scheduler
-
-      scheduler.block(req, nil) until req.settled
-    ensure
-      if waiter && req.waiter.equal?(waiter)
-        req.waiter = nil
-        req.waiter_scheduler = nil
-      end
-    end
-
-    def wake_waiter(req)
-      waiter = req.waiter
-      scheduler = req.waiter_scheduler
-
-      req.waiter = nil
-      req.waiter_scheduler = nil
-
-      scheduler.unblock(req, waiter) if scheduler && waiter
-    end
-
-    def assert_result_slot!(req)
-      raise ProtocolError, 'result arrived after query boundary' if req.query_boundary_seen
-      raise ProtocolError, 'multiple results for one pipeline unit' if req.result_seen
     end
 
     def clear_result(result)

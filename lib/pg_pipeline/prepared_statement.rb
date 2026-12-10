@@ -17,14 +17,14 @@ module PgPipeline
       freeze
     end
 
-    def typed? = @typed
+    def typed? = typed
 
-    def query(params = RequestOps::EMPTY_PARAMS) = PreparedStatementOps.query(self, params)
+    def query(params = RequestOps::EMPTY_PARAMS) = client.__send__(:query_prepared, self, params)
     alias call query
 
     def inspect
-      flag = @typed ? ' typed' : ''
-      "#<#{self.class} name=#{@name.inspect} sql=#{@sql.inspect}#{flag}>"
+      flag = typed ? ' typed' : ''
+      "#<#{self.class} name=#{name.inspect} sql=#{sql.inspect}#{flag}>"
     end
 
     private
@@ -34,10 +34,6 @@ module PgPipeline
 
   module PreparedStatementOps
     module_function
-
-    def query(statement, params)
-      ClientOps.query_prepared(statement.__send__(:client), statement, params)
-    end
 
     def snapshot_name(name)
       value = name.to_s

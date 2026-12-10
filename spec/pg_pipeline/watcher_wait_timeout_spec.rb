@@ -6,6 +6,15 @@ require "async"
 RSpec.describe "watcher wait timeout selection" do
   after { Fiber.set_scheduler(nil) if Fiber.respond_to?(:set_scheduler) }
 
+  def watcher_driver(socket)
+    PgPipeline::ConnectionDriver.allocate.tap do |driver|
+      driver.instance_variable_set(:@running, true)
+      driver.instance_variable_set(:@socket, socket)
+      driver.instance_variable_set(:@events, PgPipeline::Runtime::Queue.new)
+      driver.instance_variable_set(:@reader_rearm, PgPipeline::Runtime::Queue.new)
+    end
+  end
+
   describe PgPipeline::DriverOps do
     it "uses the zero-overhead io_wait fast path (no timeout) when the scheduler " \
        "implements #fiber_interrupt, e.g. Async and Itsi" do
@@ -30,15 +39,15 @@ RSpec.describe "watcher wait timeout selection" do
 
     it "wait_socket_readable stops as soon as d.running flips false, even mid-poll, " \
        "and never spends longer than one extra poll interval past shutdown" do
-      driver = Struct.new(:running, :socket).new(true, double("socket"))
+      driver = watcher_driver(double("socket"))
       allow(driver.socket).to receive(:wait_readable).with(0.01).and_return(nil)
 
       task = Thread.new do
         sleep 0.03
-        driver.running = false
+        driver.instance_variable_set(:@running, false)
       end
 
-      result = described_class.wait_socket_readable(driver, 0.01)
+      result = driver.__send__(:wait_socket_readable, 0.01)
       task.join
 
       expect(result).to be(false)
@@ -46,39 +55,33 @@ RSpec.describe "watcher wait timeout selection" do
     end
 
     it "wait_socket_readable returns true immediately once the socket is actually readable" do
-      driver = Struct.new(:running, :socket).new(true, double("socket"))
+      driver = watcher_driver(double("socket"))
       allow(driver.socket).to receive(:wait_readable).with(nil).and_return(true)
 
-      expect(described_class.wait_socket_readable(driver, nil)).to be(true)
+      expect(driver.__send__(:wait_socket_readable, nil)).to be(true)
       expect(driver.socket).to have_received(:wait_readable).once
     end
 
     it "wait_socket_writable follows the same contract as wait_socket_readable" do
-      driver = Struct.new(:running, :socket).new(true, double("socket"))
+      driver = watcher_driver(double("socket"))
       allow(driver.socket).to receive(:wait_writable).with(nil).and_return(true)
 
-      expect(described_class.wait_socket_writable(driver, nil)).to be(true)
+      expect(driver.__send__(:wait_socket_writable, nil)).to be(true)
     end
   end
 
   it "releases a reader watcher through plain Task#stop on Async, with no self-pipe " \
      "and no IO.select involved -- Async's own #fiber_interrupt does the work" do
     watched_reader, watched_writer = IO.pipe
-    driver = Struct.new(:running, :socket, :events, :reader_rearm).new(
-      true,
-      watched_reader,
-      PgPipeline::Runtime::Queue.new,
-      PgPipeline::Runtime::Queue.new
-    )
+    driver = watcher_driver(watched_reader)
 
     Sync do
       task = PgPipeline::Runtime.spawn(name: :reader_regression) do
-        PgPipeline::DriverOps.reader_watcher(driver)
+        driver.__send__(:reader_watcher)
       end
 
-      # Give the watcher a chance to actually enter wait_readable before we stop it.
       sleep 0.01
-      driver.running = false
+      driver.instance_variable_set(:@running, false)
       task.stop
 
       expect { task.wait(0.5) }.not_to raise_error

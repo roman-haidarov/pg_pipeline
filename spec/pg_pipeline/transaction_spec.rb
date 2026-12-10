@@ -92,7 +92,7 @@ RSpec.describe PgPipeline::Transaction do
     expect(run_error.message).to match(/fiber-local/)
     expect(conn.calls).to be_empty
 
-    tx.__send__(:open=, true)
+    tx.instance_variable_set(:@open, true)
     savepoint_error = nil
     Fiber.new do
       begin

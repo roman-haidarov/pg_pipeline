@@ -23,13 +23,13 @@ module PgPipeline
       while true
         raise_close_error if @closed
 
-        if @items.size < @limit
+        if @items.size < limit
           @items << item
-          wake_one(@consumers)
+          wake_one(consumers) unless consumers.empty?
           return item
         end
 
-        wait_on(@producers)
+        wait_on(producers)
       end
     end
 
@@ -37,14 +37,20 @@ module PgPipeline
       while true
         unless @items.empty?
           item = @items.shift
-          wake_one(@producers)
+          wake_one(producers)
           return item
         end
 
         return nil if @closed
 
-        wait_on(@consumers)
+        wait_on(consumers)
       end
+    end
+
+    def dequeue_nowait
+      item = @items.shift
+      wake_one(producers) if item && !producers.empty?
+      item
     end
 
     def close(error)
@@ -52,24 +58,26 @@ module PgPipeline
 
       @closed = true
       @close_error = error
-      wake_all(@consumers)
-      wake_all(@producers)
+      wake_all(consumers)
+      wake_all(producers)
       nil
     end
 
     def empty? = @items.empty?
     def size = @items.size
-    def waiting_producers = @producers.size
-    def waiting_consumers = @consumers.size
+    def waiting_producers = producers.size
+    def waiting_consumers = consumers.size
 
     def drain
       items = @items
       @items = []
-      wake_all(@producers)
+      wake_all(producers)
       items
     end
 
     private
+
+    attr_reader :limit, :consumers, :producers
 
     def wait_on(list)
       notification = Runtime::Notification.new

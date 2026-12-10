@@ -38,6 +38,9 @@ module PgPipeline
     end
 
     def assert_multiplexable_normalized!(sql, mode:)
+      cache = @guard_cache
+      return true if cache && cache.fetch(mode)[sql].equal?(SAFE)
+
       reason = unsafe_reason_normalized(sql, mode: mode)
       return true unless reason
 

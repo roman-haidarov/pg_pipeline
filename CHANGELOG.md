@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.3.5] - 2026-12-10
+
+Hot-path optimization of the control plane. No public API, wire or failure-model
+changes.
+
+### Changed
+
+- Socket-readable wakeups are drained by the reader watcher directly when the
+  owner is idle, instead of a reader -> owner -> reader event round trip. Both
+  run inside one explicit critical section (`ConnectionDriver#processing`);
+  failures are handed to the owner through a fault slot that is checked before
+  any queued event. See DESIGN.md §2.
+- The drain loop no longer calls `is_busy` before the `nil` that follows a query
+  result: libpq produces it locally, so one GVL-releasing call per unit is saved.
+- Request lifecycle (`queued!`, `dispatched!`, result/error recording, `finish!`,
+  `reject!`, `wait`) works on instance state directly instead of going through
+  `RequestOps` accessors; unused `RequestOps` delegators were removed.
+- Driver dispatch takes queued requests without the blocking-dequeue path, and
+  counts dispatches and completed units once per pass.
+- Driver selection stops at the first idle driver; `Pool#pipeline_driver` and
+  `PoolOps.select_driver_into` share one implementation.
+- The SQL guard answers cached safe statements before any other lookup, the
+  client checks its start/reactor state in a single call, and failover only
+  enters its retry loop after a failed first attempt.
+- `ServerCaps#fast_sync?` is computed once.
+
+### Refactored
+
+- Stateful behaviour moved from `*Ops` modules into the classes that own the
+  state: `ConnectionDriver` (was `DriverOps`), `Client` (was `ClientOps`),
+  `Session` / `Transaction` (were `SessionOps` / `TransactionOps`) and
+  `Request#cancel!`. The classes mutate their own instance variables, so every
+  `attr_accessor` / `attr_writer` and `__send__(:x=)` setter is gone. This
+  revises the 0.1 "thin state wrapper + Ops module" style: `*Ops` modules now
+  hold only stateless helpers (validation, snapshots, error construction,
+  `TransactionOps.indeterminate_commit_failure?`).
+- `Request#bind_type_map` replaces the public `type_map=` writer.
+- `Runtime::Semaphore` keeps its waiters in an insertion-ordered Hash instead of a
+  hand-written doubly linked list; FIFO order and O(1) removal are unchanged.
+- `Request` and `PoolSettings` class methods live in `class << self`.
+
 ## [0.3.4] - 2026-10-28
 
 Internal refactoring of the control plane. No intended public API or wire

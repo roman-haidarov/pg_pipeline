@@ -34,7 +34,7 @@ module PgPipeline
     def bind(request, statement)
       return unless statement.typed?
 
-      request.type_map = @cache[statement.physical_name] || PENDING
+      request.bind_type_map(@cache[statement.physical_name] || PENDING)
     end
 
     def ensure_bundle!(connection_args)
@@ -76,7 +76,7 @@ module PgPipeline
       return if map.nil?
 
       map = resolve_type_map(request, result, map)
-      request.type_map = map if request.type_map.equal?(PENDING)
+      request.bind_type_map(map) if request.type_map.equal?(PENDING)
 
       result.type_map = map
     end

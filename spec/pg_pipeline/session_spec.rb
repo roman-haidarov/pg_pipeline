@@ -52,7 +52,7 @@ RSpec.describe PgPipeline::Session do
     session = described_class.new(conn)
 
     expect(session.exec("SELECT 1")).to eq(:ok)
-    PgPipeline::SessionOps.close!(session)
+    session.__send__(:close!)
 
     expect { session.exec("SELECT 2") }
       .to raise_error(PgPipeline::Error, /no longer active/)
